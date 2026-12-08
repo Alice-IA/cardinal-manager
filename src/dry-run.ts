@@ -303,6 +303,17 @@ if (require.main === module) {
     for (const warning of result.warnings) {
       console.warn(`  AVISO: ${warning}`);
     }
+    // Los artefactos se escriben igual, para poder inspeccionarlos, pero si el
+    // spec no serviria para un VPS real el comando falla: un dry-run que
+    // termina en verde con un spec invalido ensena algo que no es, y el
+    // proposito de esta herramienta es revisar antes de gastar dinero.
+    const forced = process.argv.slice(2).includes('--force');
+    if (result.warnings.length > 0 && !forced) {
+      console.error(
+        `\nDry-run INVALIDO: ${result.warnings.length} aviso(s). Los artefactos quedaron en ${result.outDir} para inspeccionarlos, pero este spec fallaria al crear la instancia. Corrige los avisos, o repite con --force si solo querias el render.`,
+      );
+      process.exit(2);
+    }
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exit(1);
