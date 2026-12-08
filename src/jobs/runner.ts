@@ -70,7 +70,10 @@ export function createRunner(deps: RunnerDeps): Runner {
           nodeDir: deps.env.ALICE_AGENT_NODE_DIR,
           attachDir: deps.env.ALICE_AGENT_ATTACH_DIR,
         },
-        { port: deps.env.PROVISION_PORT },
+        {
+          port: deps.env.PROVISION_PORT,
+          lettaCodeVersion: deps.env.LETTA_CODE_VERSION,
+        },
       ));
 
   return {

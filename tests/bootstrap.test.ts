@@ -2,7 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildBootstrapBundle } from '../src/bootstrap/bundle';
+import {
+  buildBootstrapBundle,
+  renderBootstrapScript,
+} from '../src/bootstrap/bundle';
 import { redactCloudInit, renderCloudInit } from '../src/bootstrap/cloud-init';
 import { parseTarGz } from '../src/bootstrap/tar';
 import {
@@ -132,6 +135,20 @@ describe('cloud-init y bundle de arranque', () => {
     expect(bootstrapScript).toContain('ATTACH_AUTH_MODE=jwt');
     expect(bootstrapScript).toContain('sha256sum');
 
+    // Defecto 4: version de letta-code fijada y verificada al final.
+    expect(bootstrapScript).toContain('LETTA_CODE_VERSION="0.34.93"');
+    expect(bootstrapScript).toContain(
+      'npm install -g "@letta-ai/letta-code@${LETTA_CODE_VERSION}"',
+    );
+    expect(bootstrapScript).toContain('letta --version');
+
+    // Defecto 2: el user-data con secretos se sobrescribe, no se borra.
+    expect(bootstrapScript).toContain('/var/lib/cloud/instance/user-data.txt');
+    expect(bootstrapScript).toContain('CLOUD_USER_DATA_NOTICE');
+    expect(bootstrapScript).not.toContain(
+      'rm -f /var/lib/cloud/instance/user-data.txt',
+    );
+
     // Probar endpoint HTTP GET /bootstrap/:jobId.tar.gz y caducidad tras primer uso.
     const ctx: TestApp = await createTestApp();
     cleanups.push(ctx.close);
@@ -203,5 +220,112 @@ describe('cloud-init y bundle de arranque', () => {
     expect(entryNames).toContain('bootstrap.sh');
     expect(entryNames).toContain('alice-agent-node/install.sh');
     expect(entryNames).toContain('alice-agent-attach/server.js');
+
+    // La version fijada viaja en el bundle que se enviaria de verdad.
+    const bootstrapEntry = parseTarGz(bundleBytes).find(
+      (entry) => entry.name === 'bootstrap.sh',
+    );
+    expect(bootstrapEntry?.content.toString('utf8')).toContain(
+      'LETTA_CODE_VERSION="0.34.93"',
+    );
+  });
+
+  it('bootstrap.sh fija la version de letta-code y aborta si no coincide', () => {
+    const script = renderBootstrapScript({ lettaCodeVersion: '0.35.0' });
+
+    expect(script).toContain('LETTA_CODE_VERSION="0.35.0"');
+    expect(script).toContain(
+      '@letta-ai/letta-code@${LETTA_CODE_VERSION}',
+    );
+    expect(script).toContain('[ "${INSTALLED_LETTA_VERSION}" != "${LETTA_CODE_VERSION}" ]');
+    expect(script).toContain('exit 1');
+
+    // El valor se interpola en el script: nunca debe poder inyectar shell.
+    expect(() =>
+      renderBootstrapScript({ lettaCodeVersion: '0.34.93; rm -rf /' }),
+    ).toThrow(/LETTA_CODE_VERSION invalida/);
+  });
+
+  it('el dry-run toma SSH_SECRET_ID del entorno y lo refleja en spec.json', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'alice-dry-run-ssh-'));
+    cleanups.push(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+    const previous = process.env.SSH_SECRET_ID;
+    process.env.SSH_SECRET_ID = '580583';
+    try {
+      const result = runDryRun([
+        `--job=${TEST_JOB_ID}`,
+        `--out=${tmpBase}`,
+        '--manager-url=https://manager.alice.example.com',
+        '--model-base-url=https://litellm.alice.example.com/v1',
+      ]);
+
+      const spec = JSON.parse(fs.readFileSync(result.specPath, 'utf8')) as {
+        contaboRequestPreview: { sshKeys: number[] };
+        lettaCodeVersion: string;
+        warnings: string[];
+      };
+
+      expect(spec.contaboRequestPreview.sshKeys).toEqual([580583]);
+      expect(spec.lettaCodeVersion).toBe('0.34.93');
+      expect(result.sshKeys).toEqual([580583]);
+      expect(result.warnings).toEqual([]);
+      expect(spec.warnings).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.SSH_SECRET_ID;
+      else process.env.SSH_SECRET_ID = previous;
+    }
+  });
+
+  it('el dry-run avisa visiblemente cuando falta SSH_SECRET_ID', () => {
+    const tmpBase = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'alice-dry-run-nossh-'),
+    );
+    cleanups.push(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+    const previous = process.env.SSH_SECRET_ID;
+    delete process.env.SSH_SECRET_ID;
+    try {
+      const result = runDryRun([
+        `--job=${TEST_JOB_ID}`,
+        `--out=${tmpBase}`,
+        '--manager-url=https://manager.alice.example.com',
+        '--model-base-url=https://litellm.alice.example.com/v1',
+      ]);
+
+      const spec = JSON.parse(fs.readFileSync(result.specPath, 'utf8')) as {
+        contaboRequestPreview: { sshKeys: number[] };
+        warnings: string[];
+      };
+
+      expect(spec.contaboRequestPreview.sshKeys).toEqual([]);
+      expect(result.warnings.join('\n')).toContain('SSH_SECRET_ID');
+      expect(spec.warnings.join('\n')).toContain('SSH_SECRET_ID');
+    } finally {
+      if (previous !== undefined) process.env.SSH_SECRET_ID = previous;
+    }
+  });
+
+  it('el dry-run avisa cuando las URLs del user-data no son publicas', () => {
+    const tmpBase = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'alice-dry-run-urls-'),
+    );
+    cleanups.push(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+    const result = runDryRun([
+      `--job=${TEST_JOB_ID}`,
+      `--out=${tmpBase}`,
+      '--ssh-secret-id=580583',
+      '--manager-url=http://127.0.0.1:8090',
+      '--model-base-url=http://litellm:4000/v1',
+    ]);
+
+    const joined = result.warnings.join('\n');
+    expect(joined).toContain('MANAGER_PUBLIC_URL');
+    expect(joined).toContain('LITELLM_BASE_URL');
+    // El spec no debe filtrar secretos aunque lleve las advertencias.
+    const specRaw = fs.readFileSync(result.specPath, 'utf8');
+    expect(specRaw).not.toContain(TEST_WS_SECRET);
+    expect(specRaw).not.toContain(TEST_ATTACH_SECRET);
   });
 });

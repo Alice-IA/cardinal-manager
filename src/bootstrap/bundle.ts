@@ -1,5 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  DEFAULT_LETTA_CODE_VERSION,
+  DEFAULT_PROVISION_PORT,
+  LETTA_CODE_VERSION_PATTERN,
+} from '../config/env';
 import { createTarGz, type TarEntry } from './tar';
 
 export interface BundleSources {
@@ -10,6 +15,8 @@ export interface BundleSources {
 export interface BundleOptions {
   port?: number;
   attachRoot?: string;
+  /** Version exacta de `@letta-ai/letta-code` que se instala en el nodo. */
+  lettaCodeVersion?: string;
 }
 
 const TEXT_EXTENSIONS = new Set([
@@ -28,13 +35,25 @@ const TEXT_EXTENSIONS = new Set([
  * Genera el script `bootstrap.sh` que se empaqueta en la raiz del bundle.
  *
  * Lee los secretos escritos por cloud-init en `/run/alice-bootstrap/secrets.env`
- * (nunca los imprime ni activa `set -x`), instala Node 22 + git + letta-code,
- * configura ambos servicios con sus permisos y duenos exactos, y muestra solo
- * los fingerprints SHA-256 truncados en el log de arranque.
+ * (nunca los imprime ni activa `set -x`), instala Node 22 + git + letta-code en
+ * la version exacta `LETTA_CODE_VERSION`, configura ambos servicios con sus
+ * permisos y duenos exactos, sobrescribe el user-data que contuvo los secretos,
+ * verifica que la version instalada de letta es la esperada y muestra solo los
+ * fingerprints SHA-256 truncados en el log de arranque.
  */
 export function renderBootstrapScript(options: BundleOptions = {}): string {
-  const port = options.port ?? 4500;
+  const port = options.port ?? DEFAULT_PROVISION_PORT;
   const attachRoot = options.attachRoot ?? '/srv/alice-files';
+  const lettaCodeVersion =
+    options.lettaCodeVersion ?? DEFAULT_LETTA_CODE_VERSION;
+
+  if (!LETTA_CODE_VERSION_PATTERN.test(lettaCodeVersion)) {
+    // El valor se interpola literalmente en bootstrap.sh: nunca debe poder
+    // inyectar shell.
+    throw new Error(
+      `LETTA_CODE_VERSION invalida: "${lettaCodeVersion}" (se espera una version exacta, p. ej. ${DEFAULT_LETTA_CODE_VERSION})`,
+    );
+  }
 
   return `#!/usr/bin/env bash
 set -euo pipefail
@@ -45,6 +64,8 @@ SECRETS_ENV="\${ALICE_SECRETS_ENV:-/run/alice-bootstrap/secrets.env}"
 PORT="${port}"
 ATTACH_ROOT="${attachRoot}"
 ATTACH_PORT="\${ATTACH_PORT:-8787}"
+# Version fijada por el manager: los flags de --ws-auth dependen de ella.
+LETTA_CODE_VERSION="${lettaCodeVersion}"
 
 log() { printf '[alice-bootstrap] %s\\n' "$*"; }
 
@@ -66,8 +87,8 @@ source "\${SECRETS_ENV}"
 : "\${ATTACH_JWT_SECRET:?ATTACH_JWT_SECRET es obligatorio}"
 : "\${OPENAI_BASE_URL:?OPENAI_BASE_URL es obligatorio}"
 
-# 1. Instalar Node 22 (NodeSource), git y @letta-ai/letta-code
-log "Paso 1/6: instalando dependencias base, Node 22 y @letta-ai/letta-code"
+# 1. Instalar Node 22 (NodeSource), git y @letta-ai/letta-code (version fijada)
+log "Paso 1/6: instalando dependencias base, Node 22 y @letta-ai/letta-code@\${LETTA_CODE_VERSION}"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y --no-install-recommends curl ca-certificates gnupg git openssl
@@ -77,7 +98,7 @@ if ! command -v node >/dev/null 2>&1 || [[ "$(node -p 'Number(process.versions.n
   apt-get install -y nodejs
 fi
 
-npm install -g @letta-ai/letta-code
+npm install -g "@letta-ai/letta-code@\${LETTA_CODE_VERSION}"
 
 # Detectar IP publica del VPS para BIND_HOST de alice-agent-attach (nunca 0.0.0.0)
 PUBLIC_IP="\${BIND_HOST:-}"
@@ -185,6 +206,70 @@ MODEL_FP="$(printf '%s' "\${OPENAI_API_KEY:-}" | sha256sum | cut -c1-16)"
 log "ws-jwt-secret sha256[0:16]=\${WS_FP} perms=$(stat -c '%a %U:%G' /etc/alice-agent/ws-jwt-secret)"
 log "attach-jwt-secret sha256[0:16]=\${ATTACH_FP} perms=$(stat -c '%a %U:%G' /etc/alice-agent-attach/jwt-secret)"
 log "openai-api-key sha256[0:16]=\${MODEL_FP}"
+
+# 7. Sobrescribir el user-data que contuvo los secretos del job.
+#
+# cloud-init conserva el user-data original (WS_JWT_SECRET, ATTACH_JWT_SECRET y
+# OPENAI_API_KEY en claro) en /var/lib/cloud/instance/user-data.txt y en copias
+# del mismo arbol (instance/cloud-config.txt, seed/<datasource>/user-data, ...),
+# legible para root y para cualquiera que lea el estado local de cloud-init.
+# Borrar el archivo puede dejar el estado inconsistente, asi que se sobrescribe
+# con un aviso neutro. Los *.pkl (estado binario interno de cloud-init) no se
+# tocan: sobrescribirlos corrompe cloud-init.
+CLOUD_DATA_DIR="/var/lib/cloud"
+CLOUD_INSTANCE_DIR="\${CLOUD_DATA_DIR}/instance"
+CLOUD_USER_DATA_NOTICE="# user-data eliminado por alice-bootstrap durante el arranque: contenia los secretos del job."
+
+scrub_cloud_file() {
+  local file="$1"
+  [[ -f "\${file}" && ! -L "\${file}" ]] || return 0
+  if ! printf '%s\\n' "\${CLOUD_USER_DATA_NOTICE}" > "\${file}"; then
+    log "AVISO: no se pudo limpiar \${file}"
+    return 0
+  fi
+  chmod 0600 "\${file}" 2>/dev/null || true
+  log "user-data con secretos sobrescrito: \${file}"
+  return 0
+}
+
+file_has_job_secrets() {
+  local file="$1"
+  local needle
+  for needle in 'WS_JWT_SECRET=' 'ATTACH_JWT_SECRET=' 'OPENAI_API_KEY=' "\${WS_JWT_SECRET}" "\${ATTACH_JWT_SECRET}" "\${OPENAI_API_KEY:-}"; do
+    [[ -n "\${needle}" ]] || continue
+    # -I evita leer binarios como texto: nunca se toca un archivo binario.
+    if grep -IqF -e "\${needle}" "\${file}" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [[ -d "\${CLOUD_INSTANCE_DIR}" ]]; then
+  # Se comprueba que el archivo exista antes de sobrescribirlo.
+  if [[ -f "\${CLOUD_INSTANCE_DIR}/user-data.txt" ]]; then
+    scrub_cloud_file "\${CLOUD_INSTANCE_DIR}/user-data.txt"
+  else
+    log "Aviso: \${CLOUD_INSTANCE_DIR}/user-data.txt no existe; nada que limpiar"
+  fi
+  while IFS= read -r -d '' copy; do
+    if file_has_job_secrets "\${copy}"; then
+      scrub_cloud_file "\${copy}"
+    fi
+  done < <(find "\${CLOUD_DATA_DIR}" -type f ! -name 'user-data.txt' ! -name '*.pkl' -print0 2>/dev/null || true)
+fi
+
+# 8. Verificar que la version instalada de letta es exactamente la esperada.
+# Los flags de --ws-auth dependen de ella: si no coincide se aborta
+# ruidosamente en vez de dejar un nodo que arranca con otra version.
+log "Verificando letta-code (esperada \${LETTA_CODE_VERSION})"
+INSTALLED_LETTA_VERSION="$(letta --version 2>/dev/null | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.]+)?' | head -n 1 || true)"
+if [[ "\${INSTALLED_LETTA_VERSION}" != "\${LETTA_CODE_VERSION}" ]]; then
+  echo "ERROR: letta-code instalada '\${INSTALLED_LETTA_VERSION:-desconocida}' != '\${LETTA_CODE_VERSION}' (LETTA_CODE_VERSION). Se aborta el bootstrap para no dejar un nodo con una version distinta de la probada; reinstalar con: npm install -g @letta-ai/letta-code@\${LETTA_CODE_VERSION}" >&2
+  exit 1
+fi
+log "letta-code \${INSTALLED_LETTA_VERSION} verificada."
+
 log "Bootstrap completado."
 `;
 }

@@ -8,6 +8,7 @@ import { buildApp, type AppDeps } from '../../src/app';
 import { BootstrapTokenStore } from '../../src/bootstrap/tokens';
 import {
   DEFAULT_IMAGE_ID,
+  DEFAULT_LETTA_CODE_VERSION,
   DEFAULT_PRODUCT_ID,
   DEFAULT_REGION,
   type Env,
@@ -49,6 +50,7 @@ export function makeEnv(overrides: Partial<Env> = {}): Env {
     FAKE_NODE_PORT: 4500,
     LITELLM_BASE_URL: 'http://litellm:4000/v1',
     LITELLM_API_KEY: undefined,
+    LETTA_CODE_VERSION: DEFAULT_LETTA_CODE_VERSION,
     ALICE_AGENT_NODE_DIR: path.resolve(process.cwd(), '..', 'alice-agent-node'),
     ALICE_AGENT_ATTACH_DIR: path.resolve(
       process.cwd(),

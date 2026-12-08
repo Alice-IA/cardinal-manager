@@ -7,10 +7,13 @@ import { redactCloudInit, renderCloudInit } from './bootstrap/cloud-init';
 import { parseTarGz } from './bootstrap/tar';
 import { BootstrapTokenStore } from './bootstrap/tokens';
 import {
+  DEFAULT_FAKE_LITELLM_BASE_URL,
   DEFAULT_IMAGE_ID,
+  DEFAULT_LETTA_CODE_VERSION,
   DEFAULT_PRODUCT_ID,
   DEFAULT_PROVISION_PORT,
   DEFAULT_REGION,
+  findUnreachableUrlProblem,
 } from './config/env';
 import { buildDisplayName } from './jobs/runner';
 import { JobStore } from './jobs/store';
@@ -27,6 +30,7 @@ interface DryRunArgs {
   managerPublicUrl: string;
   modelBaseUrl: string;
   modelKey: string;
+  lettaCodeVersion: string;
   nodeDir: string;
   attachDir: string;
 }
@@ -39,6 +43,10 @@ export interface DryRunResult {
   bundlePath: string;
   specPath: string;
   bundleEntries: string[];
+  /** `sshKeys` que se enviarian a la API de Contabo. */
+  sshKeys: number[];
+  /** Problemas detectados que harian fallar el aprovisionamiento real. */
+  warnings: string[];
 }
 
 function parseCliArgs(argv: readonly string[]): DryRunArgs {
@@ -81,6 +89,8 @@ function parseCliArgs(argv: readonly string[]): DryRunArgs {
     productId: map.get('product') ?? process.env.PRODUCT_ID ?? DEFAULT_PRODUCT_ID,
     region: map.get('region') ?? process.env.REGION ?? DEFAULT_REGION,
     imageId: map.get('image') ?? process.env.IMAGE_ID ?? DEFAULT_IMAGE_ID,
+    // Igual que el proveedor: SSH_SECRET_ID sale del entorno, salvo que se
+    // pase --ssh-secret-id explicito.
     sshSecretId,
     managerPublicUrl:
       map.get('manager-url') ??
@@ -89,11 +99,15 @@ function parseCliArgs(argv: readonly string[]): DryRunArgs {
     modelBaseUrl:
       map.get('model-base-url') ??
       process.env.LITELLM_BASE_URL ??
-      'http://litellm:4000/v1',
+      DEFAULT_FAKE_LITELLM_BASE_URL,
     modelKey:
       map.get('model-key') ??
       process.env.LITELLM_API_KEY ??
       'sk-dry-run-placeholder-key',
+    lettaCodeVersion:
+      map.get('letta-code-version') ??
+      process.env.LETTA_CODE_VERSION ??
+      DEFAULT_LETTA_CODE_VERSION,
     nodeDir: path.resolve(
       process.env.ALICE_AGENT_NODE_DIR ??
         path.join(process.cwd(), '..', 'alice-agent-node'),
@@ -132,12 +146,18 @@ export function runDryRun(argv: readonly string[] = process.argv.slice(2)): DryR
   const wsSecret = randomBytes(32).toString('hex');
   const attachSecret = randomBytes(32).toString('hex');
 
+  const sshKeys = args.sshSecretId !== undefined ? [args.sshSecretId] : [];
+  const warnings = collectWarnings(args, sshKeys);
+
   const bundle = buildBootstrapBundle(
     {
       nodeDir: args.nodeDir,
       attachDir: args.attachDir,
     },
-    { port: DEFAULT_PROVISION_PORT },
+    {
+      port: DEFAULT_PROVISION_PORT,
+      lettaCodeVersion: args.lettaCodeVersion,
+    },
   );
 
   const issued = tokenStore.issue(job.jobId, bundle);
@@ -185,12 +205,14 @@ export function runDryRun(argv: readonly string[] = process.argv.slice(2)): DryR
           imageId: args.imageId,
           productId: args.productId,
           region: args.region,
-          sshKeys: args.sshSecretId !== undefined ? [args.sshSecretId] : [],
+          sshKeys,
           displayName,
           defaultUser: 'root',
           period: 1,
           userDataBytes: Buffer.byteLength(cloudInit, 'utf8'),
         },
+        lettaCodeVersion: args.lettaCodeVersion,
+        warnings,
         fingerprintsSha256: {
           wsSecret: fingerprint(wsSecret),
           attachSecret: fingerprint(attachSecret),
@@ -215,7 +237,47 @@ export function runDryRun(argv: readonly string[] = process.argv.slice(2)): DryR
     bundlePath,
     specPath,
     bundleEntries,
+    sshKeys,
+    warnings,
   };
+}
+
+/**
+ * Detecta los valores que harian fallar el aprovisionamiento real para que el
+ * dry-run no ensene un `spec.json` enganoso.
+ */
+function collectWarnings(args: DryRunArgs, sshKeys: readonly number[]): string[] {
+  const warnings: string[] = [];
+
+  if (sshKeys.length === 0) {
+    warnings.push(
+      'SSH_SECRET_ID no definido (ni --ssh-secret-id ni el entorno): spec.json sale con "sshKeys": [] y Contabo rechazaria la instancia.',
+    );
+  }
+
+  const urls = [
+    [
+      'MANAGER_PUBLIC_URL',
+      args.managerPublicUrl,
+      'el nodo no podria descargar el bundle',
+    ],
+    [
+      'LITELLM_BASE_URL',
+      args.modelBaseUrl,
+      'el agente arrancaria sin modelo y fallaria en cada turno',
+    ],
+  ] as const;
+
+  for (const [variable, value, consequence] of urls) {
+    const problem = findUnreachableUrlProblem(value);
+    if (problem) {
+      warnings.push(
+        `${variable}="${value}" no es alcanzable desde el VPS (${problem.reason}): escrito en el user-data, ${consequence}.`,
+      );
+    }
+  }
+
+  return warnings;
 }
 
 function fingerprint(value: string): string {
@@ -233,6 +295,14 @@ if (require.main === module) {
     console.log(`  bundle (.tar.gz)   : ${result.bundlePath}`);
     console.log(`  spec (sin secretos): ${result.specPath}`);
     console.log(`  archivos en bundle : ${result.bundleEntries.length}`);
+    console.log(
+      `  sshKeys (Contabo)  : ${
+        result.sshKeys.length > 0 ? result.sshKeys.join(', ') : '(vacio)'
+      }`,
+    );
+    for (const warning of result.warnings) {
+      console.warn(`  AVISO: ${warning}`);
+    }
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exit(1);

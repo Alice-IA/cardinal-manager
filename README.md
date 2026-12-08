@@ -25,7 +25,7 @@ manager  --POST {BACKEND_URL}/internal/provision/ready {jobId, ok, ...}-->  back
 | Variable | Obligatoria | Default | Uso |
 |---|---|---|---|
 | `MANAGER_PORT` | no | `8090` | Puerto HTTP del manager. |
-| `MANAGER_PUBLIC_URL` | no | `http://127.0.0.1:<port>` | URL desde la que el VPS descarga `/bootstrap/:jobId.tar.gz`. |
+| `MANAGER_PUBLIC_URL` | si `PROVIDER=contabo` | `http://127.0.0.1:<port>` (solo `fake`) | URL desde la que el VPS descarga `/bootstrap/:jobId.tar.gz`. |
 | `INTERNAL_TOKEN` | **sí** (32+) | — | Secreto compartido para `X-Internal-Token` y firma HMAC de tokens de bootstrap. |
 | `BACKEND_URL` | no | `http://backend:3000` | Base del callback `/internal/provision/ready`. |
 | `PROVIDER` | no | `fake` | Proveedor activo: `fake` o `contabo`. |
@@ -41,16 +41,29 @@ manager  --POST {BACKEND_URL}/internal/provision/ready {jobId, ok, ...}-->  back
 | `PROVISION_MAX_ATTEMPTS` | no | `3` | Intentos máximos con backoff acotado ante `PROVIDER_ERROR`. |
 | `PROVISION_PORT` | no | `4500` | Puerto del App Server en el VPS. |
 | `FAKE_NODE_PORT` | no | `4500` | Puerto local consultado por `FakeProvider.healthCheck`. |
-| `LITELLM_BASE_URL` | no | `http://litellm:4000/v1` | Fallback si el request no incluye `modelBaseUrl`. |
+| `LITELLM_BASE_URL` | si `PROVIDER=contabo` | `http://litellm:4000/v1` (solo `fake`) | Fallback si el request no incluye `modelBaseUrl`. |
 | `LITELLM_API_KEY` | no | — | Fallback si el request no incluye `modelKey`. |
+| `LETTA_CODE_VERSION` | no | `0.34.93` | Versión exacta de `@letta-ai/letta-code` que instala `bootstrap.sh`. |
 | `ALICE_AGENT_NODE_DIR` | no | `../alice-agent-node` | Ruta a los scripts/units de `alice-agent-node`. |
 | `ALICE_AGENT_ATTACH_DIR` | no | `../alice-agent-attach` | Ruta a los archivos de `alice-agent-attach`. |
 | `LOG_LEVEL` | no | `info` | `fatal\|error\|warn\|info\|debug\|trace\|silent`. |
 | `NODE_ENV` | no | `development` | `development\|test\|production`. |
 
 Si `PROVIDER=contabo` y falta cualquiera de `CONTABO_CLIENT_ID`,
-`CONTABO_CLIENT_SECRET`, `CONTABO_API_USER`, `CONTABO_API_PASSWORD` o
-`SSH_SECRET_ID`, el proceso **no arranca** e indica exactamente cuál falta.
+`CONTABO_CLIENT_SECRET`, `CONTABO_API_USER`, `CONTABO_API_PASSWORD`,
+`SSH_SECRET_ID`, `MANAGER_PUBLIC_URL` o `LITELLM_BASE_URL`, el proceso **no
+arranca** e indica exactamente cuál falta.
+
+### URLs que se escriben dentro de la instancia
+
+`MANAGER_PUBLIC_URL` y `LITELLM_BASE_URL` viajan en el `user-data`, así que con
+`PROVIDER=contabo` tienen que ser alcanzables **desde internet**. El manager
+rechaza al arrancar cualquier valor loopback (`localhost`, `127.0.0.1`,
+`0.0.0.0`, `::1`), cualquier nombre de servicio del compose (`litellm`,
+`backend`, `gateway`, `redis`) y cualquier host sin dominio, porque en el VPS no
+resuelven: el nodo fallaría al descargar el bundle (`127.0.0.1:8090` es el
+propio VPS) o arrancaría sin modelo (`litellm:4000`). Los defaults de la red de
+docker siguen vigentes sólo para `PROVIDER=fake`.
 
 ## Contrato HTTP
 
@@ -156,6 +169,14 @@ En este primer corte los secretos del job (`wsSecret`, `attachSecret`,
 en `runcmd`) para arrancar nodos sin requerir acceso a GitHub ni un servicio de
 enrolamiento adicional.
 
+Al final del arranque `bootstrap.sh` **sobrescribe** (no borra, para no romper el
+estado de cloud-init) `/var/lib/cloud/instance/user-data.txt` y cualquier otra
+copia de texto bajo `/var/lib/cloud` (`instance/cloud-config.txt`,
+`seed/<datasource>/user-data`, ...) que todavía contenga los secretos, dejando un
+aviso neutro. Los `*.pkl` (estado binario interno de cloud-init) no se tocan
+porque sobrescribirlos corrompe cloud-init; por eso los secretos pueden seguir
+presentes en el estado serializado del nodo, legibles para `root`.
+
 **Alternativa futura recomendada**: eliminar por completo los secretos del
 `user-data`. En su lugar, el nodo generará sus propios secretos HS256
 (`ws-jwt-secret` y `jwt-secret`) localmente en el primer arranque y los
@@ -185,6 +206,11 @@ dejando en `user-data` únicamente el token efímero de descarga/enrolamiento.
    sensibles (`INTERNAL_TOKEN`, `wsSecret`, `attachSecret`, `modelKey`,
    `bootstrapToken`, credenciales de Contabo), y los mensajes de error pasan
    por `sanitizeMessage` antes de guardarse o enviarse al callback.
+6. **Versión de Letta fijada**: `LETTA_CODE_VERSION` (default `0.34.93`, la que
+   corre en `.61`) se interpola en `bootstrap.sh`, que instala
+   `@letta-ai/letta-code@<versión>` y **aborta** si `letta --version` no
+   coincide: los flags de `--ws-auth` dependen de esa versión y preferimos un
+   nodo que falla ruidosamente a uno que arranca con otra.
 
 ## Pruebas y modo seco (`dry-run`)
 
@@ -201,4 +227,10 @@ Contabo y escribe en `/tmp/alice-provision/<jobId>/`:
 - `cloud-init.yaml`: `#cloud-config` renderizado
 - `cloud-init.redacted.yaml`: versión con placeholders (`<BOOTSTRAP_TOKEN>`, `<WS_SECRET>`, `<ATTACH_SECRET>`, `<MODEL_KEY>`) lista para revisión
 - `bundle.tar.gz`: bundle completo de arranque
-- `spec.json`: resumen del payload de Contabo y fingerprints SHA-256 (sin secretos)
+- `spec.json`: resumen del payload de Contabo (incluido `sshKeys`, tomado de
+  `SSH_SECRET_ID` o de `--ssh-secret-id`), `lettaCodeVersion`, `warnings` y
+  fingerprints SHA-256 (sin secretos)
+
+Si falta `SSH_SECRET_ID`, el dry-run lo dice con una advertencia visible y en
+`spec.json` (`"sshKeys": []` + `warnings`), y también avisa cuando
+`MANAGER_PUBLIC_URL` / `LITELLM_BASE_URL` no serían alcanzables desde el VPS.
