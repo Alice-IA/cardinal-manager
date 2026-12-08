@@ -1,112 +1,100 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { EnvValidationError, parseEnv } from '../src/config/env';
-
-let opsDir: string;
-let emptyDir: string;
-
-beforeAll(() => {
-  opsDir = mkdtempSync(path.join(tmpdir(), 'cm-ops-'));
-  mkdirSync(path.join(opsDir, 'scripts'));
-  writeFileSync(
-    path.join(opsDir, 'scripts', 'deploy.sh'),
-    '#!/usr/bin/env bash\nexit 0\n',
-  );
-  emptyDir = mkdtempSync(path.join(tmpdir(), 'cm-empty-'));
-});
-
-afterAll(() => {
-  rmSync(opsDir, { recursive: true, force: true });
-  rmSync(emptyDir, { recursive: true, force: true });
-});
+import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_IMAGE_ID,
+  DEFAULT_PRODUCT_ID,
+  DEFAULT_PROVISION_TIMEOUT_MS,
+  DEFAULT_REGION,
+  EnvValidationError,
+  parseEnv,
+} from '../src/config/env';
 
 function raw(
   overrides: Record<string, string | undefined> = {},
 ): NodeJS.ProcessEnv {
   return {
     INTERNAL_TOKEN: 'x'.repeat(32),
-    ALICE_OPS_DIR: opsDir,
-    LETTA_TAG: '0.34.39',
-    LITELLM_BASE_URL: 'http://litellm:4000',
     ...overrides,
   };
 }
 
 describe('parseEnv', () => {
-  it('aplica los defaults documentados y resuelve ALICE_OPS_DIR', () => {
+  it('aplica los defaults documentados con PROVIDER=fake', () => {
     const env = parseEnv(raw());
 
     expect(env.MANAGER_PORT).toBe(8090);
     expect(env.BACKEND_URL).toBe('http://backend:3000');
-    expect(env.ALICE_NODE).toBe('local');
-    expect(env.PROVISION_TIMEOUT_MS).toBe(180000);
+    expect(env.PROVIDER).toBe('fake');
+    expect(env.PRODUCT_ID).toBe(DEFAULT_PRODUCT_ID);
+    expect(env.REGION).toBe(DEFAULT_REGION);
+    expect(env.IMAGE_ID).toBe(DEFAULT_IMAGE_ID);
+    expect(env.SSH_SECRET_ID).toBeUndefined();
+    expect(env.PROVISION_TIMEOUT_MS).toBe(DEFAULT_PROVISION_TIMEOUT_MS);
+    expect(env.PROVISION_TIMEOUT_MS).toBe(900_000);
     expect(env.LOG_LEVEL).toBe('info');
     expect(env.NODE_ENV).toBe('development');
-    expect(env.ALICE_OPS_DIR).toBe(path.resolve(opsDir));
-    expect(env.LITELLM_API_KEY).toBeUndefined();
   });
 
-  it('sin INTERNAL_TOKEN falla', () => {
+  it('sin INTERNAL_TOKEN o con menos de 32 caracteres falla', () => {
     expect(() => parseEnv(raw({ INTERNAL_TOKEN: undefined }))).toThrow(
       EnvValidationError,
     );
-  });
-
-  it('INTERNAL_TOKEN con menos de 32 caracteres falla', () => {
     expect(() => parseEnv(raw({ INTERNAL_TOKEN: 'x'.repeat(31) }))).toThrow(
       EnvValidationError,
     );
   });
 
-  it('sin ALICE_OPS_DIR falla', () => {
-    expect(() => parseEnv(raw({ ALICE_OPS_DIR: undefined }))).toThrow(
-      EnvValidationError,
+  it('PROVIDER=contabo sin credenciales falla indicando exactamente cual falta', () => {
+    let caught: unknown;
+    try {
+      parseEnv(raw({ PROVIDER: 'contabo' }));
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(EnvValidationError);
+    const err = caught as EnvValidationError;
+    expect(err.message).toContain('CONTABO_CLIENT_ID');
+    expect(err.message).toContain('CONTABO_CLIENT_SECRET');
+    expect(err.message).toContain('CONTABO_API_USER');
+    expect(err.message).toContain('CONTABO_API_PASSWORD');
+    expect(err.message).toContain('SSH_SECRET_ID');
+  });
+
+  it('PROVIDER=contabo detecta una credencial individual faltante', () => {
+    let caught: unknown;
+    try {
+      parseEnv(
+        raw({
+          PROVIDER: 'contabo',
+          CONTABO_CLIENT_ID: 'cid',
+          CONTABO_CLIENT_SECRET: 'csec',
+          CONTABO_API_USER: 'user@example.com',
+          SSH_SECRET_ID: '580583',
+        }),
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(EnvValidationError);
+    const err = caught as EnvValidationError;
+    expect(err.message).toContain('CONTABO_API_PASSWORD');
+    expect(err.message).not.toContain('CONTABO_CLIENT_ID');
+  });
+
+  it('PROVIDER=contabo arranca con todas las credenciales y SSH_SECRET_ID', () => {
+    const env = parseEnv(
+      raw({
+        PROVIDER: 'contabo',
+        CONTABO_CLIENT_ID: 'cid',
+        CONTABO_CLIENT_SECRET: 'csec',
+        CONTABO_API_USER: 'user@example.com',
+        CONTABO_API_PASSWORD: 'secret-password',
+        SSH_SECRET_ID: '580583',
+      }),
     );
-  });
 
-  it('ALICE_OPS_DIR relativo falla', () => {
-    expect(() =>
-      parseEnv(raw({ ALICE_OPS_DIR: 'alice-ops' })),
-    ).toThrow(EnvValidationError);
-  });
-
-  it('ALICE_OPS_DIR sin scripts/deploy.sh falla', () => {
-    expect(() => parseEnv(raw({ ALICE_OPS_DIR: emptyDir }))).toThrow(
-      EnvValidationError,
-    );
-  });
-
-  it('sin LETTA_TAG falla', () => {
-    expect(() => parseEnv(raw({ LETTA_TAG: undefined }))).toThrow(
-      EnvValidationError,
-    );
-  });
-
-  it('LETTA_TAG=latest falla', () => {
-    expect(() => parseEnv(raw({ LETTA_TAG: 'latest' }))).toThrow(
-      EnvValidationError,
-    );
-    expect(() => parseEnv(raw({ LETTA_TAG: 'LATEST' }))).toThrow(
-      EnvValidationError,
-    );
-  });
-
-  it('sin LITELLM_BASE_URL falla', () => {
-    expect(() => parseEnv(raw({ LITELLM_BASE_URL: undefined }))).toThrow(
-      EnvValidationError,
-    );
-  });
-
-  it('LITELLM_BASE_URL invalida falla', () => {
-    expect(() =>
-      parseEnv(raw({ LITELLM_BASE_URL: 'no-es-url' })),
-    ).toThrow(EnvValidationError);
-  });
-
-  it('LITELLM_API_KEY es opcional y se conserva si viene', () => {
-    const env = parseEnv(raw({ LITELLM_API_KEY: 'sk-pruebas' }));
-    expect(env.LITELLM_API_KEY).toBe('sk-pruebas');
+    expect(env.PROVIDER).toBe('contabo');
+    expect(env.SSH_SECRET_ID).toBe(580583);
   });
 });

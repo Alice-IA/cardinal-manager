@@ -34,7 +34,10 @@ async function main(): Promise<void> {
 
   try {
     await app.listen({ port: env.MANAGER_PORT, host: '0.0.0.0' });
-    logger.info({ port: env.MANAGER_PORT }, 'manager_listening');
+    logger.info(
+      { port: env.MANAGER_PORT, provider: env.PROVIDER },
+      'manager_listening',
+    );
   } catch (error) {
     logger.error({ err: error }, 'listen_failed');
     process.exit(1);

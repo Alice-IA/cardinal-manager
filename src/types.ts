@@ -1,32 +1,52 @@
-import type { ChildProcess } from 'node:child_process';
+export type Transport = 'ws' | 'wss';
 
-export interface ExecFileOptions {
-  env?: NodeJS.ProcessEnv;
-  timeout?: number;
-  maxBuffer?: number;
+export type ProvisionErrorCode =
+  | 'PROVIDER_ERROR'
+  | 'TIMEOUT'
+  | 'HEALTHCHECK_FAILED';
+
+export interface ManagerProvisionRequest {
+  jobId: string;
+  sandboxId: string;
+  userId: string;
+  tokenSha256: string;
+  wsSecret?: string;
+  attachSecret?: string;
+  modelKey?: string;
+  modelBaseUrl?: string;
+  imageId?: string;
+  productId?: string;
+  region?: string;
 }
 
-export interface ExecFileError extends Error {
-  code?: number | string | null;
-  killed?: boolean;
-  signal?: NodeJS.Signals | null;
-  cmd?: string;
+export interface GeneratedSecrets {
+  ws: string;
+  attach: string;
 }
 
-export type ExecCallback = (
-  error: ExecFileError | null,
-  stdout: string,
-  stderr: string,
-) => void;
+export interface ManagerCallback {
+  jobId: string;
+  ok: boolean;
+  containerName?: string;
+  internalHost?: string;
+  port?: number;
+  transport?: Transport;
+  containerId?: string;
+  code?: string;
+  message?: string;
+  secrets?: GeneratedSecrets;
+}
 
-export type ExecFileFn = (
-  file: string,
-  args: readonly string[],
-  options: ExecFileOptions,
-  callback: ExecCallback,
-) => ChildProcess;
+export interface OrphanContainer {
+  name: string;
+  labels: Record<string, string>;
+  containerId: string;
+  status: string;
+}
 
 export type FetchLike = (
   input: string | URL,
   init?: RequestInit,
 ) => Promise<Response>;
+
+export type SleepFn = (ms: number, signal?: AbortSignal) => Promise<void>;

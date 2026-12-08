@@ -1,6 +1,6 @@
-export type JobStatus = 'pending' | 'running' | 'ready' | 'failed';
+import type { GeneratedSecrets, Transport } from '../types';
 
-export type Transport = 'ws' | 'wss';
+export type JobStatus = 'pending' | 'running' | 'ready' | 'failed';
 
 export interface JobResult {
   containerName?: string;
@@ -22,14 +22,19 @@ export interface JobInput {
 
 export interface Job extends JobInput {
   status: JobStatus;
+  attempts: number;
   createdAt: number;
   updatedAt: number;
+  startedAt?: number;
+  finishedAt?: number;
   expiresAt: number;
   result: JobResult;
 }
 
 export interface JobOutcome extends Omit<JobResult, 'callbackDelivered'> {
   ok: boolean;
+  /** Secretos generados por el manager: viajan en el callback, nunca en GET /provision/:jobId. */
+  secrets?: GeneratedSecrets;
 }
 
 export interface PublicJob {
@@ -68,7 +73,7 @@ export class JobStore {
 
   /**
    * Devuelve null si el jobId ya existe (activo o terminal) y no expiro.
-   * No se reutiliza un jobId: un retry del backend debe traer uno nuevo.
+   * POST /provision usa esto para garantizar idempotencia (202 sin duplicar).
    */
   create(input: JobInput): Job | null {
     this.pruneExpired();
@@ -78,6 +83,7 @@ export class JobStore {
     const job: Job = {
       ...input,
       status: 'pending',
+      attempts: 0,
       createdAt: timestamp,
       updatedAt: timestamp,
       expiresAt: timestamp + this.ttlMs,
@@ -101,10 +107,20 @@ export class JobStore {
   markRunning(jobId: string): Job | null {
     const job = this.get(jobId);
     if (!job) return null;
+    const timestamp = this.now();
     if (job.status === 'pending') {
       job.status = 'running';
-      job.updatedAt = this.now();
+      job.startedAt = timestamp;
+      job.updatedAt = timestamp;
     }
+    return job;
+  }
+
+  recordAttempt(jobId: string): Job | null {
+    const job = this.get(jobId);
+    if (!job) return null;
+    job.attempts += 1;
+    job.updatedAt = this.now();
     return job;
   }
 
@@ -112,10 +128,12 @@ export class JobStore {
     const job = this.get(jobId);
     if (!job) return null;
 
-    const { ok, ...result } = outcome;
+    const { ok, secrets: _secrets, ...result } = outcome;
+    const timestamp = this.now();
     job.status = ok ? 'ready' : 'failed';
     job.result = { ...job.result, ...result };
-    job.updatedAt = this.now();
+    job.finishedAt = timestamp;
+    job.updatedAt = timestamp;
     return job;
   }
 
@@ -171,7 +189,7 @@ export class JobStore {
   }
 }
 
-/** Respuesta publica: nunca incluye tokenSha256, userId ni callbackDelivered. */
+/** Respuesta publica: nunca incluye tokenSha256, userId, secretos ni callbackDelivered. */
 export function toPublicJob(job: Job): PublicJob {
   const publicJob: PublicJob = {
     jobId: job.jobId,

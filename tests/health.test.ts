@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { FakeProvider } from '../src/providers';
 import { createTestApp, type TestApp } from './helpers/app';
-import { makeExecFileError } from './helpers/fake-exec-file';
 
 const apps: TestApp[] = [];
 
@@ -10,42 +10,34 @@ afterEach(async () => {
   }
 });
 
-async function start(): Promise<TestApp> {
-  const ctx = await createTestApp();
-  apps.push(ctx);
-  return ctx;
-}
+describe('GET /health y GET /readyz', () => {
+  it('GET /health responde 200 {ok:true} sin token', async () => {
+    const ctx = await createTestApp();
+    apps.push(ctx);
 
-describe('GET /readyz', () => {
-  it('34. 200 si docker version responde, sin token', async () => {
-    const ctx = await start();
-    // El fake responde a cualquier execFile con exito.
+    const res = await ctx.app.inject({ method: 'GET', url: '/health' });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ ok: true });
+  });
+
+  it('GET /readyz responde 200 {ok:true} cuando el proveedor esta listo', async () => {
+    const ctx = await createTestApp();
+    apps.push(ctx);
+
     const res = await ctx.app.inject({ method: 'GET', url: '/readyz' });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ ok: true });
   });
 
-  it('34b. 503 si docker version falla', async () => {
-    const ctx = await createTestApp({ responder: { code: 1, stderr: 'Cannot connect' } });
+  it('GET /readyz responde 503 {ok:false} cuando el proveedor no esta listo', async () => {
+    const provider = new FakeProvider();
+    provider.isReady = async () => false;
+
+    const ctx = await createTestApp({ provider });
     apps.push(ctx);
+
     const res = await ctx.app.inject({ method: 'GET', url: '/readyz' });
     expect(res.statusCode).toBe(503);
     expect(res.json()).toEqual({ ok: false });
-  });
-
-  it('34c. 503 si docker version no responde (timeout)', async () => {
-    const ctx = await createTestApp({
-      responder: {
-        error: makeExecFileError({
-          message: 'Command failed: timed out',
-          code: 'ETIMEDOUT',
-          killed: true,
-          signal: 'SIGTERM',
-        }),
-      },
-    });
-    apps.push(ctx);
-    const res = await ctx.app.inject({ method: 'GET', url: '/readyz' });
-    expect(res.statusCode).toBe(503);
   });
 });

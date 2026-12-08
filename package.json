@@ -2,13 +2,14 @@
   "name": "cardinal-manager",
   "version": "0.1.0",
   "private": true,
-  "description": "Sandbox Manager de Alice: habla solo Docker a traves de alice-ops",
+  "description": "Sandbox Manager de Alice: aprovisiona nodos VPS (Fake / Contabo) y sirve bundles de arranque",
   "main": "dist/main.js",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "dev": "tsx src/main.ts",
+    "dry-run": "tsx src/dry-run.ts",
     "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
     "start": "node dist/main.js",
     "test": "vitest run",

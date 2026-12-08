@@ -65,10 +65,7 @@ export function createCallback(deps: CallbackDeps): Callback {
         }
       }
 
-      deps.logger.error(
-        { jobId: job.jobId, attempts },
-        'CALLBACK_FAILED',
-      );
+      deps.logger.error({ jobId: job.jobId, attempts }, 'CALLBACK_FAILED');
       return false;
     },
   };
@@ -96,6 +93,13 @@ function buildPayload(
   for (const field of fields) {
     const value = outcome[field];
     if (value !== undefined) payload[field] = value;
+  }
+
+  if (outcome.secrets) {
+    payload.secrets = {
+      ws: outcome.secrets.ws,
+      attach: outcome.secrets.attach,
+    };
   }
 
   return payload;

@@ -1,28 +1,39 @@
-import { execFile as nodeExecFile } from 'node:child_process';
 import Fastify, {
   type FastifyBaseLogger,
   type FastifyError,
   type FastifyInstance,
 } from 'fastify';
 import type { Logger } from 'pino';
-import type { Env } from './config/env';
 import { createInternalAuth } from './auth/internal-token';
+import { BootstrapTokenStore } from './bootstrap/tokens';
+import type { Env } from './config/env';
 import { createCallback } from './jobs/callback';
 import { createRunner } from './jobs/runner';
 import { JobStore } from './jobs/store';
 import { createLogger } from './observability/logger';
+import {
+  abortableSleep,
+  createProviderFromEnv,
+  type SandboxProvider,
+} from './providers';
+import { registerBootstrapRoutes } from './routes/bootstrap';
 import { registerHealthRoutes } from './routes/health';
 import { registerProvisionRoutes } from './routes/provision';
-import type { ExecFileFn, FetchLike } from './types';
+import type { FetchLike, SleepFn } from './types';
 
 export interface AppDeps {
-  execFile?: ExecFileFn;
+  provider?: SandboxProvider;
   fetchImpl?: FetchLike;
   logger?: Logger;
   store?: JobStore;
-  callbackBackoffMs?: number[];
+  bootstrapTokens?: BootstrapTokenStore;
+  bundleBuilder?: () => Buffer;
+  callbackBackoffMs?: readonly number[];
   callbackTimeoutMs?: number;
-  sleep?: (ms: number) => Promise<void>;
+  retryBackoffMs?: readonly number[];
+  healthCheckMaxAttempts?: number;
+  healthCheckBackoffMs?: readonly number[];
+  sleep?: SleepFn;
 }
 
 export interface BuildAppOptions {
@@ -30,17 +41,18 @@ export interface BuildAppOptions {
   deps?: AppDeps;
 }
 
-const defaultSleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
-
 export function buildApp({ env, deps = {} }: BuildAppOptions): FastifyInstance {
   const logger = deps.logger ?? createLogger(env);
   const store = deps.store ?? new JobStore();
-  const execFile = deps.execFile ?? (nodeExecFile as unknown as ExecFileFn);
+  const bootstrapTokens =
+    deps.bootstrapTokens ??
+    new BootstrapTokenStore({ signingKey: env.INTERNAL_TOKEN });
   const fetchImpl: FetchLike = deps.fetchImpl ?? globalThis.fetch;
+  const provider =
+    deps.provider ?? createProviderFromEnv(env, { fetchImpl });
   const callbackBackoffMs = deps.callbackBackoffMs ?? [1000, 4000, 16000];
   const callbackTimeoutMs = deps.callbackTimeoutMs ?? 10_000;
-  const sleep = deps.sleep ?? defaultSleep;
+  const sleep = deps.sleep ?? abortableSleep;
 
   const app = Fastify({
     loggerInstance: logger as FastifyBaseLogger,
@@ -53,10 +65,23 @@ export function buildApp({ env, deps = {} }: BuildAppOptions): FastifyInstance {
     backendUrl: env.BACKEND_URL,
     internalToken: env.INTERNAL_TOKEN,
     backoffMs: callbackBackoffMs,
-    sleep,
+    sleep: (ms) => sleep(ms),
     timeoutMs: callbackTimeoutMs,
   });
-  const runner = createRunner({ execFile, logger, env, store, callback });
+
+  const runner = createRunner({
+    provider,
+    logger,
+    env,
+    store,
+    callback,
+    bootstrapTokens,
+    bundleBuilder: deps.bundleBuilder,
+    sleep,
+    retryBackoffMs: deps.retryBackoffMs,
+    healthCheckMaxAttempts: deps.healthCheckMaxAttempts,
+    healthCheckBackoffMs: deps.healthCheckBackoffMs,
+  });
 
   app.setErrorHandler((error: FastifyError, request, reply) => {
     if (error.statusCode === 400 || error.statusCode === 415) {
@@ -66,19 +91,25 @@ export function buildApp({ env, deps = {} }: BuildAppOptions): FastifyInstance {
     return reply.code(500).send({ error: { code: 'INTERNAL_ERROR' } });
   });
 
-  registerHealthRoutes(app, { execFile, logger });
+  registerHealthRoutes(app, { provider });
   registerProvisionRoutes(app, {
-    env,
     store,
     runner,
-    execFile,
+    provider,
     logger,
     auth,
   });
+  registerBootstrapRoutes(app, {
+    bootstrapTokens,
+    logger,
+  });
 
   store.startSweeper();
+  bootstrapTokens.startSweeper();
+
   app.addHook('onClose', async () => {
     store.stop();
+    bootstrapTokens.stop();
   });
 
   return app;
